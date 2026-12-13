@@ -4,8 +4,6 @@ name: probe-arm64-speed
 # fastest for the Raspberry Pi 5 image.
 
 on:
-  push:
-    branches: [probe-arm64-speed]
   workflow_dispatch:
 
 jobs:

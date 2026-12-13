@@ -1,0 +1,72 @@
+name: probe-native-clang
+
+# Throwaway probe (fork only): the qemu-user aarch64 chroot from
+# probe-arm64-speed, with the compiler and linker swapped for the host's
+# native amd64 clang/lld (poudriere's native-xtools idea), so only configure,
+# make and the other aarch64 tools stay emulated.
+
+on:
+  push:
+    branches: [probe-arm64-speed]
+  workflow_dispatch:
+
+jobs:
+  qemu-user-native-clang:
+    name: qemu-user aarch64 chroot + native amd64 clang
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          usesh: true
+          cpu: 4
+          mem: 8192
+          run: |
+            set -eu
+            pkg install -y qemu-user-static patchelf > /dev/null
+            service qemu_user_static onestart
+            mkdir -p /a64
+            fetch -q -o /tmp/base.txz https://download.freebsd.org/releases/arm64/aarch64/15.1-RELEASE/base.txz
+            tar -xf /tmp/base.txz -C /a64
+            cp /etc/resolv.conf /a64/etc/
+            mkdir -p /a64/usr/local/bin
+            cp /usr/local/bin/qemu-aarch64-static /a64/usr/local/bin/
+            mount -t devfs devfs /a64/dev
+
+            # The host's amd64 base, read-only, supplies the amd64 runtime
+            # linker and libraries the native clang needs; the chroot's own
+            # /lib and /usr/lib are aarch64.
+            mkdir -p /a64/nxb
+            mount -t nullfs -o ro / /a64/nxb
+            # Copies, so patching them leaves the host's toolchain alone.
+            # DT_RPATH (not RUNPATH) because it also applies to the libraries'
+            # own dependencies; otherwise rtld falls back to the chroot's
+            # hints and finds aarch64 libc.
+            mkdir -p /a64/nxbt/usr/bin /a64/nxbt/usr/lib
+            for t in clang ld.lld; do
+              cp "$(realpath /usr/bin/$t)" /a64/nxbt/usr/bin/$t
+              patchelf --set-interpreter /nxb/libexec/ld-elf.so.1 \
+                --force-rpath --set-rpath /nxb/lib:/nxb/usr/lib /a64/nxbt/usr/bin/$t
+            done
+            ln -s ld.lld /a64/nxbt/usr/bin/ld
+            # clang finds its headers relative to its own path.
+            ln -s /nxb/usr/lib/clang /a64/nxbt/usr/lib/clang
+
+            cc -static -O2 -o /tmp/xcc .github/probe/xcc.c
+            for n in cc clang c++ clang++; do
+              rm -f /a64/usr/bin/$n
+              cp /tmp/xcc /a64/usr/bin/$n
+            done
+
+            printf '#include <stdio.h>\nint main(void){puts("hello");return 0;}\n' > /a64/tmp/t.c
+            chroot /a64 cc -o /tmp/t /tmp/t.c
+            file /a64/tmp/t
+            chroot /a64 /tmp/t
+            printf '#include <string>\nint main(){std::string s("hi");return s.size()!=2;}\n' > /a64/tmp/t.cc
+            chroot /a64 c++ -o /tmp/tcc /tmp/t.cc
+            chroot /a64 /tmp/tcc
+
+            cp .github/probe/bench.sh /a64/tmp/
+            chroot /a64 /bin/sh /tmp/bench.sh amd64-qemu-user-native-clang
