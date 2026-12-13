@@ -1,0 +1,89 @@
+name: probe-arm64-speed
+
+# Throwaway probe (fork only): which runner can build aarch64 FreeBSD code
+# fastest for the Raspberry Pi 5 image.
+
+on:
+  push:
+    branches: [probe-arm64-speed]
+  workflow_dispatch:
+
+jobs:
+  arm-kvm:
+    name: KVM on ubuntu-24.04-arm
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: |
+          nproc; uname -a
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          lsmod | grep -i kvm || echo "no kvm module"
+          sudo dmesg | grep -i -E 'kvm|hyp' | head -20 || true
+
+  mac-hvf:
+    name: HVF on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu
+          sysctl kern.hv_support || true
+          brew install qemu > /dev/null
+          # A paused aarch64 guest is enough: an unsupported HVF fails at
+          # accelerator init (HV_UNSUPPORTED), before any firmware runs.
+          qemu-system-aarch64 -M virt -accel hvf -cpu host -m 512 -display none -S -monitor none -serial none &
+          pid=$!
+          sleep 8
+          if kill -0 $pid 2>/dev/null; then
+            echo "HVF: guest started"; kill $pid
+          else
+            wait $pid || echo "HVF: qemu exited $?"
+            exit 1
+          fi
+
+  tcg-arm-vm:
+    name: aarch64 VM (TCG) on ubuntu-24.04-arm
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          arch: aarch64
+          usesh: true
+          cpu: 4
+          mem: 8192
+          run: sh .github/probe/bench.sh arm-vm-tcg
+
+  qemu-user-amd64:
+    name: qemu-user aarch64 chroot on amd64 KVM
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          usesh: true
+          cpu: 4
+          mem: 8192
+          run: |
+            set -eu
+            sh .github/probe/bench.sh amd64-native
+            pkg install -y qemu-user-static > /dev/null
+            service qemu_user_static onestart
+            binmiscctl list | grep -A2 -i aarch64 | head -5
+            mkdir -p /a64
+            fetch -q -o /tmp/base.txz https://download.freebsd.org/releases/arm64/aarch64/15.1-RELEASE/base.txz
+            tar -xf /tmp/base.txz -C /a64
+            cp /etc/resolv.conf /a64/etc/
+            # imgact_binmisc resolves the interpreter inside the chroot.
+            mkdir -p /a64/usr/local/bin
+            cp /usr/local/bin/qemu-aarch64-static /a64/usr/local/bin/
+            mount -t devfs devfs /a64/dev
+            cp .github/probe/bench.sh /a64/tmp/
+            chroot /a64 /bin/sh /tmp/bench.sh amd64-qemu-user
